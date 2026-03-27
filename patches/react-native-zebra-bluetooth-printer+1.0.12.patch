@@ -1,0 +1,67 @@
+]633;E;{   diff -u --label "a/android/src/main/java/com/zebrabluetoothprinter/BluetoothService.java"           --label "b/android/src/main/java/com/zebrabluetoothprinter/BluetoothService.java"           "$BT_ORIG" "$BT_MOD"\x3b   diff -u --label "a/android/src/main/java/com/zebrabluetoothprinter/RNZebraBluetoothPrinterModule.java"           --label "b/android/src/main/java/com/zebrabluetoothprinter/RNZebraBluetoothPrinterModule.java"           "$MOD_ORIG" "$MOD_MOD"\x3b } > /home/abubakarasif/Solutionave/nordic-printer/patches/react-native-zebra-bluetooth-printer+1.0.12.patch;16eb39c4-a7d8-4862-9510-2517642864a0]633;C--- a/android/src/main/java/com/zebrabluetoothprinter/BluetoothService.java
++++ b/android/src/main/java/com/zebrabluetoothprinter/BluetoothService.java
+@@ -83,7 +83,20 @@
+     public synchronized int getState() {
+         return mState;
+     }
+-    
++
++    /**
++     * Write raw bytes to the connected SPP socket.
++     * Bypasses the Zebra SDK entirely — pure OutputStream write.
++     */
++    public void write(byte[] buffer) {
++        ConnectedThread r;
++        synchronized (this) {
++            if (mState != STATE_CONNECTED || mConnectedThread == null) return;
++            r = mConnectedThread;
++        }
++        r.write(buffer);
++    }
++
+     public synchronized void stop() {
+         if (mConnectedThread != null) {
+             mConnectedThread.cancel();
+--- a/android/src/main/java/com/zebrabluetoothprinter/RNZebraBluetoothPrinterModule.java
++++ b/android/src/main/java/com/zebrabluetoothprinter/RNZebraBluetoothPrinterModule.java
+@@ -1,6 +1,7 @@
+ 
+ package com.zebrabluetoothprinter;
+ 
++import java.io.UnsupportedEncodingException;
+ import com.facebook.react.bridge.Callback;
+ import android.widget.Toast;
+ import android.app.Activity;
+@@ -365,6 +366,32 @@
+     return found;
+   }
+ 
++  /**
++   * Write raw bytes to the currently connected SPP socket.
++   * Call connectDevice(address) first and wait for it to resolve.
++   * Bypasses the Zebra SDK print path entirely — no SGD language override.
++   */
++  @ReactMethod
++  public void writeRaw(String data, final Promise promise) {
++    if (mService == null) {
++      promise.reject("NOT_CONNECTED", "Bluetooth service not initialized");
++      return;
++    }
++    if (mService.getState() != BluetoothService.STATE_CONNECTED) {
++      promise.reject("NOT_CONNECTED", "No device connected. Call connectDevice(address) first.");
++      return;
++    }
++    try {
++      byte[] bytes = data.getBytes("UTF-8");
++      mService.write(bytes);
++      promise.resolve(true);
++    } catch (UnsupportedEncodingException e) {
++      promise.reject("ENCODE_ERROR", e.toString());
++    } catch (Exception e) {
++      promise.reject("WRITE_ERROR", e.toString());
++    }
++  }
++
+   @ReactMethod
+   public void connectDevice(String address,final Promise promise) {
+     BluetoothAdapter adapter = this.bluetoothManager.getAdapter();

@@ -1,10 +1,13 @@
 
 /**
  * Zebra ZQ220 Plus Printer Screen
- * Uses official Zebra SDK (ZSDK_ANDROID_API.jar) via react-native-zebra-bluetooth-printer
+ * Uses raw SPP Bluetooth socket via react-native-zebra-bluetooth-printer
  *
- * The SDK's print() method manages its own Bluetooth connection internally.
- * No manual connection/disconnection handling is needed.
+ * Flow:
+ *   1. Load paired devices via pairedDevices()
+ *   2. Connect to printer via connectDevice(address) — opens persistent SPP socket
+ *   3. Print via writeRaw(cpcl) — writes raw bytes, no SDK language override
+ *   4. Disconnect via stopBluetooth()
  *
  * CPCL syntax for ZQ220 Plus (203 DPI):
  *   ! <offset> <h_dpi> <v_dpi> <label_height_dots> <qty>
@@ -12,7 +15,7 @@
  *   PRINT
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -36,14 +39,13 @@ interface PrinterDevice {
   address: string;
 }
 
-// Official Zebra SDK wrapper — uses ZSDK_ANDROID_API.jar under the hood
 let ZebraPrinter: any = null;
 let zebraPackageInstalled = false;
 
 try {
   const mod = require('react-native-zebra-bluetooth-printer').default;
-  zebraPackageInstalled = true; // package found in node_modules
-  ZebraPrinter = mod;           // will be null/undefined if no native build yet
+  zebraPackageInstalled = true;
+  ZebraPrinter = mod;
 } catch (e) {
   zebraPackageInstalled = false;
 }
@@ -52,9 +54,15 @@ export default function PrinterScreen() {
   const [devices, setDevices] = useState<PrinterDevice[]>([]);
   const [selectedDevice, setSelectedDevice] = useState<PrinterDevice | null>(null);
   const [isScanning, setIsScanning] = useState(false);
+  const [isConnecting, setIsConnecting] = useState(false);
+  const [isConnected, setIsConnected] = useState(false);
   const [isPrinting, setIsPrinting] = useState(false);
   const [customText, setCustomText] = useState('Hello World');
   const [status, setStatus] = useState('Ready');
+
+  // Refs to resolve/reject the connectDevice promise from event callbacks
+  const connectResolve = useRef<(() => void) | null>(null);
+  const connectReject = useRef<((reason: string) => void) | null>(null);
 
   useEffect(() => {
     initBluetooth();
@@ -86,7 +94,6 @@ export default function PrinterScreen() {
     }
   };
 
-  // Listen for devices discovered during scanDevices()
   const setupEventListeners = () => {
     if (!ZebraPrinter || !NativeModules.RNZebraBluetoothPrinter) return () => {};
 
@@ -106,17 +113,44 @@ export default function PrinterScreen() {
       } catch {}
     });
 
-    return () => deviceFoundSub.remove();
+    const connectedSub = emitter.addListener('EVENT_CONNECTED', () => {
+      setIsConnected(true);
+      setIsConnecting(false);
+      setStatus('Connected');
+      connectResolve.current?.();
+      connectResolve.current = null;
+      connectReject.current = null;
+    });
+
+    const lostSub = emitter.addListener('EVENT_CONNECTION_LOST', () => {
+      setIsConnected(false);
+      setStatus('Connection lost');
+    });
+
+    const failedSub = emitter.addListener('EVENT_UNABLE_CONNECT', () => {
+      setIsConnected(false);
+      setIsConnecting(false);
+      setStatus('Failed to connect');
+      connectReject.current?.('Unable to connect to printer');
+      connectResolve.current = null;
+      connectReject.current = null;
+    });
+
+    return () => {
+      deviceFoundSub.remove();
+      connectedSub.remove();
+      lostSub.remove();
+      failedSub.remove();
+    };
   };
 
-  // Load already-paired devices from the OS (recommended first step)
   const loadPairedDevices = async () => {
     if (!ZebraPrinter) {
       Alert.alert(
         zebraPackageInstalled ? 'Native Build Required' : 'Module Missing',
         zebraPackageInstalled
-          ? 'The Zebra native module requires a native build. Run: eas build --platform android'
-          : 'Package not installed. Run: bun add react-native-zebra-bluetooth-printer --legacy-peer-deps'
+          ? 'A native build is required. Run: bun android'
+          : 'Package not installed. Run: bun add react-native-zebra-bluetooth-printer'
       );
       return;
     }
@@ -132,7 +166,7 @@ export default function PrinterScreen() {
       setDevices(list);
       setStatus(list.length > 0
         ? `${list.length} paired device(s) found`
-        : 'No paired devices. Pair your printer via Android Bluetooth settings first.');
+        : 'No paired devices. Pair via Android Bluetooth settings first.');
     } catch (e) {
       setStatus('Error loading paired devices');
       Alert.alert('Error', String(e));
@@ -141,14 +175,13 @@ export default function PrinterScreen() {
     }
   };
 
-  // Scan for nearby (unpaired) Bluetooth devices
   const scanNearby = async () => {
     if (!ZebraPrinter) {
       Alert.alert(
         zebraPackageInstalled ? 'Native Build Required' : 'Module Missing',
         zebraPackageInstalled
-          ? 'The Zebra native module requires a native build. Run: eas build --platform android'
-          : 'Package not installed. Run: bun add react-native-zebra-bluetooth-printer --legacy-peer-deps'
+          ? 'A native build is required. Run: bun android'
+          : 'Package not installed. Run: bun add react-native-zebra-bluetooth-printer'
       );
       return;
     }
@@ -156,7 +189,6 @@ export default function PrinterScreen() {
     setDevices([]);
     setStatus('Scanning for nearby devices...');
     try {
-      // EVENT_DEVICE_FOUND fires for each device found; promise resolves when scan finishes
       await ZebraPrinter.scanDevices();
       setStatus('Scan complete');
     } catch (e) {
@@ -167,29 +199,65 @@ export default function PrinterScreen() {
     }
   };
 
-  // CPCL command for ZQ220 Plus (203 DPI)
-  // Header:  ! <offset> <h_dpi> <v_dpi> <label_height_dots> <qty>
-  // TEXT:    TEXT <font> <size> <x> <y> <text_data>
+  // Open a persistent SPP socket to the printer.
+  // EVENT_CONNECTED / EVENT_UNABLE_CONNECT fire to signal outcome.
+  const connectPrinter = async () => {
+    if (!selectedDevice || !ZebraPrinter) return;
+
+    setIsConnecting(true);
+    setStatus(`Connecting to ${selectedDevice.name}...`);
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        connectResolve.current = resolve;
+        connectReject.current = reject;
+        ZebraPrinter.connectDevice(selectedDevice.address).catch(reject);
+      });
+    } catch (e) {
+      setIsConnecting(false);
+      setIsConnected(false);
+      setStatus('Connection failed');
+      Alert.alert('Connection Error', String(e));
+    }
+  };
+
+  const disconnectPrinter = async () => {
+    if (!ZebraPrinter) return;
+    try {
+      await ZebraPrinter.stopBluetooth();
+    } catch (e) {
+      console.error('Disconnect error:', e);
+    } finally {
+      setIsConnected(false);
+      setStatus('Disconnected');
+    }
+  };
+
+  // CPCL for ZQ220 Plus (203 DPI, 2-inch label)
   const generateCPCL = (text: string): string => {
     return (
-      '! 0 203 203 406 1\r\n' +   // 2-inch tall label (406 dots at 203 DPI)
-      'TEXT 4 0 50 50 ' + text + '\r\n' +  // font=4, size=0, x=50, y=50
+      '! 0 203 203 406 1\r\n' +
+      'TEXT 4 0 50 50 ' + text + '\r\n' +
       'PRINT\r\n'
     );
   };
 
-  // The Zebra SDK opens its OWN Bluetooth connection per print job and closes it after
+  // Write raw CPCL bytes directly to the open SPP socket — bypasses Zebra SDK print path
   const printLabel = async () => {
     if (!selectedDevice) {
       Alert.alert('No Printer Selected', 'Please select a printer first');
+      return;
+    }
+    if (!isConnected) {
+      Alert.alert('Not Connected', 'Connect to the printer before printing');
       return;
     }
     if (!ZebraPrinter) {
       Alert.alert(
         zebraPackageInstalled ? 'Native Build Required' : 'Module Missing',
         zebraPackageInstalled
-          ? 'The Zebra native module requires a native build. Run: eas build --platform android'
-          : 'Package not installed. Run: bun add react-native-zebra-bluetooth-printer --legacy-peer-deps'
+          ? 'A native build is required. Run: bun android'
+          : 'Package not installed.'
       );
       return;
     }
@@ -198,8 +266,8 @@ export default function PrinterScreen() {
     setStatus('Sending print job...');
     try {
       const cpcl = generateCPCL(customText);
-      console.log('Sending CPCL to', selectedDevice.address, ':\n', cpcl);
-      await ZebraPrinter.print(selectedDevice.address, cpcl);
+      console.log('writeRaw CPCL →', selectedDevice.address, '\n', cpcl);
+      await ZebraPrinter.writeRaw(cpcl);
       setStatus('✅ Printed successfully!');
     } catch (e) {
       setStatus('❌ Print failed: ' + String(e));
@@ -248,16 +316,21 @@ export default function PrinterScreen() {
               </View>
               <Button
                 title={selectedDevice?.id === device.id ? '✓ Selected' : 'Select'}
-                onPress={() => setSelectedDevice(device)}
+                onPress={() => {
+                  setSelectedDevice(device);
+                  if (isConnected) {
+                    disconnectPrinter();
+                  }
+                }}
                 color={selectedDevice?.id === device.id ? '#4CAF50' : '#2196F3'}
               />
             </View>
           ))}
         </View>
 
-        {/* Print */}
+        {/* Connection */}
         <View style={styles.section}>
-          <ThemedText style={styles.sectionTitle}>Print</ThemedText>
+          <ThemedText style={styles.sectionTitle}>Connection</ThemedText>
 
           {selectedDevice ? (
             <View style={styles.selectedBadge}>
@@ -265,8 +338,38 @@ export default function PrinterScreen() {
               <ThemedText style={styles.selectedAddr}>{selectedDevice.address}</ThemedText>
             </View>
           ) : (
-            <ThemedText style={styles.hint}>Select a printer above to enable printing</ThemedText>
+            <ThemedText style={styles.hint}>Select a printer above first</ThemedText>
           )}
+
+          <View style={[styles.buttonRow, { marginTop: 10 }]}>
+            <View style={styles.btnFlex}>
+              <Button
+                title={isConnecting ? 'Connecting...' : 'Connect'}
+                onPress={connectPrinter}
+                disabled={!selectedDevice || isConnected || isConnecting}
+                color="#2196F3"
+              />
+            </View>
+            <View style={styles.btnFlex}>
+              <Button
+                title="Disconnect"
+                onPress={disconnectPrinter}
+                disabled={!isConnected}
+                color="#F44336"
+              />
+            </View>
+          </View>
+
+          {isConnecting && <ActivityIndicator style={styles.loader} color="#2196F3" />}
+
+          {isConnected && (
+            <ThemedText style={styles.connectedBadge}>● Connected</ThemedText>
+          )}
+        </View>
+
+        {/* Print */}
+        <View style={styles.section}>
+          <ThemedText style={styles.sectionTitle}>Print</ThemedText>
 
           <ThemedText style={styles.label}>Text to Print:</ThemedText>
           <TextInput
@@ -286,7 +389,7 @@ export default function PrinterScreen() {
           <Button
             title={isPrinting ? 'Printing...' : '🖨️ Print'}
             onPress={printLabel}
-            disabled={isPrinting || !selectedDevice}
+            disabled={isPrinting || !isConnected}
             color="#4CAF50"
           />
         </View>
@@ -301,14 +404,14 @@ export default function PrinterScreen() {
         {!zebraPackageInstalled && (
           <View style={[styles.section, styles.warningSection]}>
             <ThemedText style={styles.warningText}>
-              {'⚠️ Package not found\nRun: bun add react-native-zebra-bluetooth-printer --legacy-peer-deps'}
+              {'⚠️ Package not found\nRun: bun add react-native-zebra-bluetooth-printer'}
             </ThemedText>
           </View>
         )}
         {zebraPackageInstalled && !ZebraPrinter && (
           <View style={[styles.section, styles.warningSection]}>
             <ThemedText style={styles.warningText}>
-              {'⚠️ Native module not linked — a native build is required.\nRun: eas build --platform android'}
+              {'⚠️ Native module not linked — a native build is required.\nRun: bun android'}
             </ThemedText>
           </View>
         )}
@@ -349,6 +452,7 @@ const styles = StyleSheet.create({
   deviceInfo: { flex: 1 },
   deviceName: { fontSize: 15, fontWeight: '500' },
   deviceAddress: { fontSize: 11, color: '#888', fontFamily: 'monospace', marginTop: 2 },
+  connectedBadge: { color: '#4CAF50', fontWeight: '600', marginTop: 8, fontSize: 13 },
   selectedBadge: {
     backgroundColor: '#e8f5e9',
     borderRadius: 6,
